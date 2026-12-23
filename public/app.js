@@ -306,8 +306,8 @@
       status('Analyzing image…');
       const blob = await cropAsBlob();
       const start = performance.now();
-      const { logits } = await predict(blob);
-      const elapsed = performance.now() - start;
+      const { logits, inference_ms } = await predict(blob);
+      const elapsed = Number.isFinite(inference_ms) ? inference_ms : performance.now() - start;
       const p = probabilityOfDefective(logits);
       showPrediction(p, elapsed);
       status('Analysis complete. Record the observed condition for field evaluation.');
