@@ -1,13 +1,16 @@
-/* PharmaVision: crop in the browser, inference in a Vercel Python function (/api/predict).
-   The browser sends a 224 x 224 crop; the server applies ImageNet normalization.
-   Class index 0 = defective, threshold = 0.40.
+/* PharmaVision: browser-only inference with ONNX Runtime Web.
+   Matching the Kaggle reconstruction: RGB, resize to 224 x 224,
+   ImageNet normalization, class index 0 = defective, threshold = 0.40.
    Research prototype. Never use to release pharmaceutical product. */
 (() => {
   'use strict';
 
-  const PREDICT_URL = '/api/predict'; // same origin as the site, so no CORS setup is needed
+  const MODEL_URL = '/model/efficientnetv2_s.onnx';
+  const ONNX_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
   const IMAGE_SIZE = 224;
   const THRESHOLD = 0.40;
+  const MEAN = [0.485, 0.456, 0.406];
+  const STD = [0.229, 0.224, 0.225];
   const MAX_FILE_SIZE = 20 * 1024 * 1024;
   const MAX_PREVIEW_SIDE = 1400;
   const acceptedTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -207,14 +210,14 @@
     loadFile(event.dataTransfer.files?.[0]);
   });
 
-  function cropAsBlob() {
+  function cropAsTensor() {
     if (!sourceImage || !selection || selection.w < 2 || selection.h < 2) {
       throw new Error('Please select a larger crop that includes the tablet.');
     }
     const offscreen = document.createElement('canvas');
     offscreen.width = IMAGE_SIZE;
     offscreen.height = IMAGE_SIZE;
-    const offCtx = offscreen.getContext('2d');
+    const offCtx = offscreen.getContext('2d', { willReadFrequently: true });
     offCtx.imageSmoothingEnabled = true;
     offCtx.imageSmoothingQuality = 'high';
     const xScale = sourceImage.width / ui.canvas.width;
@@ -223,37 +226,45 @@
       selection.x * xScale, selection.y * yScale,
       selection.w * xScale, selection.h * yScale,
       0, 0, IMAGE_SIZE, IMAGE_SIZE);
-    // PNG is lossless, so the server sees exactly the pixels the old in-browser code used.
-    return new Promise((resolve, reject) => {
-      offscreen.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('Could not prepare the image.'))), 'image/png');
-    });
-  }
-
-  async function predict(blob) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 60000);
-    try {
-      const res = await fetch(PREDICT_URL, { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: blob, signal: controller.signal });
-      if (!res.ok) throw new Error(`Server error (${res.status}). Please try again.`);
-      return await res.json();
-    } catch (error) {
-      if (error.name === 'AbortError') throw new Error('The server took too long to respond. Please try again.');
-      throw error;
-    } finally {
-      clearTimeout(timer);
+    const pixels = offCtx.getImageData(0, 0, IMAGE_SIZE, IMAGE_SIZE).data;
+    const planeSize = IMAGE_SIZE * IMAGE_SIZE;
+    const tensor = new Float32Array(3 * planeSize);
+    for (let i = 0; i < planeSize; i++) {
+      const p = i * 4;
+      tensor[i] = ((pixels[p] / 255) - MEAN[0]) / STD[0];
+      tensor[planeSize + i] = ((pixels[p + 1] / 255) - MEAN[1]) / STD[1];
+      tensor[planeSize * 2 + i] = ((pixels[p + 2] / 255) - MEAN[2]) / STD[2];
     }
+    return new window.ort.Tensor('float32', tensor, [1, 3, IMAGE_SIZE, IMAGE_SIZE]);
   }
 
-  // Runs on page load: wakes the function if it was idle and updates the indicator.
-  async function warmUp() {
-    modelIndicator('loading', 'Connecting to model');
-    try {
-      const res = await fetch(PREDICT_URL, { cache: 'no-store' });
-      if (!res.ok) throw new Error('bad status');
+  async function getModel() {
+    if (session) return session;
+    if (loadingPromise) return loadingPromise;
+    loadingPromise = (async () => {
+      if (!window.ort) throw new Error('Model runtime did not load. Check your internet connection and reload.');
+      modelIndicator('loading', 'Loading model');
+      status('Loading the 80+ MB model. This can take a while on mobile data…');
+      window.ort.env.wasm.numThreads = 1; // Reliable without cross-origin isolation on Safari/Chrome.
+      window.ort.env.wasm.wasmPaths = ONNX_CDN;
+      const response = await fetch(MODEL_URL, { method: 'HEAD', cache: 'no-store' });
+      if (!response.ok) throw new Error('Model file not found. Add public/model/efficientnetv2_s.onnx to your repository and redeploy.');
+      const newSession = await window.ort.InferenceSession.create(MODEL_URL, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+      });
+      if (!newSession.inputNames.length || !newSession.outputNames.length) {
+        throw new Error('The model does not expose the expected input and output.');
+      }
+      session = newSession;
       modelIndicator('ready', 'Model ready');
-    } catch (_) {
+      return session;
+    })();
+    try { return await loadingPromise; }
+    catch (error) {
       modelIndicator('error', 'Model unavailable');
-    }
+      throw error;
+    } finally { loadingPromise = null; }
   }
 
   function probabilityOfDefective(logits) {
@@ -303,11 +314,14 @@
     busy = true;
     refreshAnalyzeState();
     try {
-      status('Analyzing image…');
-      const blob = await cropAsBlob();
+      const inferenceSession = await getModel();
+      status('Running local image analysis…');
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const tensor = cropAsTensor();
       const start = performance.now();
-      const { logits } = await predict(blob);
+      const output = await inferenceSession.run({ [inferenceSession.inputNames[0]]: tensor });
       const elapsed = performance.now() - start;
+      const logits = output[inferenceSession.outputNames[0]]?.data;
       const p = probabilityOfDefective(logits);
       showPrediction(p, elapsed);
       status('Analysis complete. Record the observed condition for field evaluation.');
@@ -349,5 +363,4 @@
   });
 
   refreshAnalyzeState();
-  warmUp();
 })();
