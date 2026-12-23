@@ -45,12 +45,11 @@ For context, the published study benchmarked 12 architectures and reported an **
 ## Website and technical implementation
 
 - **Interface:** HTML, CSS and JavaScript; responsive for mobile and desktop.
-- **Inference:** ONNX Runtime Web with WebAssembly execution **in the visitor's browser**; no separate prediction API in the current deployment.
-- **Images:** Inference is performed locally in the browser. Photographs are not sent to an AI inference server by this version of the application.
-- **Model size:** Approximately 78 MB, downloaded by the browser when required. Subsequent visits may use browser caching.
-- **Field records:** Optional session logging and CSV export; do not assume a record is permanently stored unless exported.
+- **Inference:** The browser crops and encodes the selected tablet region as a 224 × 224 PNG. It sends that crop to the same-origin `POST /api/predict` endpoint. The Vercel Python function loads `api/model/model.onnx`, runs ONNX Runtime on CPU, and returns model logits plus `inference_ms`.
+- **Runtime:** Python **3.12**, with dependencies listed in the root `requirements.txt`. `vercel.json` includes the ONNX model file in the function bundle. `GET /api/predict` is used as a health check and to warm the model instance.
+- **Images:** Cropped images are sent to the server for analysis and are not stored by the application. The browser does not download the ONNX model.
+- **Field records:** Optional session logging remains in the browser; export a CSV to save a copy. These records are separate from image analysis.
 
-**Known deployment limitation:** An approximately 78 MB model may initialize slowly on desktop hardware and may fail with WebAssembly memory errors on some mobile browsers. A server-hosted inference API is a potential future improvement; **it is not implemented in this version**.
 
 ## Responsible field evaluation
 
