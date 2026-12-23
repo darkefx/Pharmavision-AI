@@ -1,6 +1,9 @@
 {
   "version": 2,
   "outputDirectory": "public",
+  "functions": {
+    "api/predict.py": { "includeFiles": "api/model/**" }
+  },
   "headers": [
     {
       "source": "/model/(.*)",
